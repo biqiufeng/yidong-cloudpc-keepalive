@@ -73,6 +73,16 @@ final class KeepAliveEngine {
         NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == viewerBundleID }
     }
 
+    static func runningLaunchers() -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == launcherBundleID }
+    }
+
+    static func runningAllCloudApps() -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == viewerBundleID || $0.bundleIdentifier == launcherBundleID
+        }
+    }
+
     static func hasAccessibilityPermission() -> Bool {
         // AXIsProcessTrusted updates immediately after granting permission;
         // CGPreflightPostEventAccess is cached per-process until restart.
@@ -232,13 +242,19 @@ final class KeepAliveStore: ObservableObject {
     }
 
     @Published var viewerRunning: Bool = false
+    @Published var launcherRunning: Bool = false
     @Published var viewerPID: Int32? = nil
     @Published var hasPermission: Bool = false
     @Published var isBusy: Bool = false
+    @Published var isClosingCloudApp: Bool = false
     @Published var lastStatusText: String = "尚未触发"
     @Published var lastSuccess: Bool? = nil
     @Published var countdownText: String = "10:00"
     @Published var deliveredCount: Int = 0
+
+    var anyCloudAppRunning: Bool {
+        viewerRunning || launcherRunning
+    }
 
     private var nextTriggerDate: Date?
     private var heartbeatTimer: Timer?
@@ -277,6 +293,7 @@ final class KeepAliveStore: ObservableObject {
             viewerRunning = false
             viewerPID = nil
         }
+        launcherRunning = !KeepAliveEngine.runningLaunchers().isEmpty
         hasPermission = KeepAliveEngine.hasAccessibilityPermission()
     }
 
@@ -364,6 +381,14 @@ final class KeepAliveStore: ObservableObject {
             }
             return
         }
+        if let launcher = KeepAliveEngine.runningLaunchers().first {
+            if #available(macOS 14.0, *) {
+                launcher.activate()
+            } else {
+                launcher.activate(options: [.activateIgnoringOtherApps])
+            }
+            return
+        }
         let candidates = [
             (NSHomeDirectory() as NSString).appendingPathComponent("Applications/移动云电脑.app"),
             "/Applications/移动云电脑.app"
@@ -372,12 +397,66 @@ final class KeepAliveStore: ObservableObject {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: config, completionHandler: nil)
+            lastStatusText = "\(KeepAliveEngine.shortTime()) 正在打开移动云电脑…"
+            lastSuccess = nil
             return
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: launcherBundleID) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
+            lastStatusText = "\(KeepAliveEngine.shortTime()) 正在打开移动云电脑…"
+            lastSuccess = nil
+        }
+    }
+
+    func closeCloudComputerApp() {
+        guard !isClosingCloudApp else { return }
+        let targets = KeepAliveEngine.runningAllCloudApps()
+        guard !targets.isEmpty else {
+            refreshSystemState()
+            return
+        }
+
+        isClosingCloudApp = true
+        KeepAliveEngine.appendLog("closing 移动云电脑 (\(targets.count) process(es))")
+
+        // First request graceful termination (viewer first, then launcher)
+        let ordered = targets.sorted { a, _ in a.bundleIdentifier == viewerBundleID }
+        for app in ordered {
+            app.terminate()
+        }
+
+        workQueue.async { [weak self] in
+            // Wait up to 1.5s for graceful exit, then forceTerminate any leftover cloud client process
+            for _ in 0..<10 {
+                usleep(150_000)
+                if KeepAliveEngine.runningAllCloudApps().isEmpty {
+                    break
+                }
+            }
+            let remaining = KeepAliveEngine.runningAllCloudApps()
+            for app in remaining {
+                app.forceTerminate()
+            }
+            if !remaining.isEmpty {
+                usleep(300_000)
+            }
+            let stillRunning = !KeepAliveEngine.runningAllCloudApps().isEmpty
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isClosingCloudApp = false
+                self.refreshSystemState()
+                let t = KeepAliveEngine.shortTime()
+                if stillRunning {
+                    self.lastStatusText = "\(t) 关闭移动云电脑未完全退出"
+                    self.lastSuccess = false
+                } else {
+                    self.lastStatusText = "\(t) 已关闭移动云电脑"
+                    self.lastSuccess = true
+                    KeepAliveEngine.appendLog("移动云电脑 closed cleanly")
+                }
+            }
         }
     }
 
@@ -455,11 +534,15 @@ struct ContentView: View {
                     Spacer()
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(store.viewerRunning ? Color.green : Color.gray.opacity(0.45))
+                            .fill(store.viewerRunning ? Color.green : (store.launcherRunning ? Color.orange : Color.gray.opacity(0.45)))
                             .frame(width: 7, height: 7)
                         if let pid = store.viewerPID, store.viewerRunning {
                             Text("运行中 (PID \(String(pid)))")
                                 .font(.system(size: 12, weight: .medium))
+                        } else if store.launcherRunning {
+                            Text("启动器运行中（未连桌面）")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
                         } else {
                             Text("未启动（自动跳过）")
                                 .font(.system(size: 12))
@@ -540,26 +623,40 @@ struct ContentView: View {
                     .stroke(Color.primary.opacity(0.08), lineWidth: 1)
             )
 
-            // Action Buttons
+            // Keep-alive manual trigger button
+            Button(action: { store.triggerNow(force: true) }) {
+                if store.isBusy {
+                    ProgressView()
+                        .scaleEffect(0.6)
+                        .frame(maxWidth: .infinity, minHeight: 16)
+                } else {
+                    Label("立即保活一次", systemImage: "bolt.fill")
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .controlSize(.regular)
+            .disabled(!store.viewerRunning || store.isBusy)
+
+            // Bottom Cloud PC Open / Close buttons
             HStack(spacing: 10) {
                 Button(action: { store.openCloudComputerApp() }) {
-                    Label(store.viewerRunning ? "切到移动云电脑" : "打开移动云电脑", systemImage: "arrow.up.forward.app")
+                    Label(store.anyCloudAppRunning ? "打开 / 切到云电脑" : "打开移动云电脑", systemImage: "play.circle")
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.regular)
 
-                Button(action: { store.triggerNow(force: true) }) {
-                    if store.isBusy {
+                Button(role: .destructive, action: { store.closeCloudComputerApp() }) {
+                    if store.isClosingCloudApp {
                         ProgressView()
                             .scaleEffect(0.6)
                             .frame(maxWidth: .infinity, minHeight: 16)
                     } else {
-                        Label("立即保活", systemImage: "bolt.fill")
+                        Label("关闭移动云电脑", systemImage: "power")
                             .frame(maxWidth: .infinity)
                     }
                 }
                 .controlSize(.regular)
-                .disabled(!store.viewerRunning || store.isBusy)
+                .disabled(!store.anyCloudAppRunning || store.isClosingCloudApp)
             }
 
             // Footer
