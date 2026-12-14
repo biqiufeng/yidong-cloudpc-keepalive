@@ -3,6 +3,7 @@ import CoreGraphics
 import AppKit
 import SwiftUI
 import IOKit
+import ApplicationServices
 
 // China Mobile Cloud Computer (移动云电脑) SPICE desktop viewer & launcher bundle IDs
 private let viewerBundleID = "com.chinaMobile.SOHOCloudComputer"
@@ -117,6 +118,160 @@ final class KeepAliveEngine {
         let data = fh.readDataToEndOfFile()
         guard let text = String(data: data, encoding: .utf8) else { return false }
         return text.contains("stage=api_return")
+    }
+
+    /// Finds the main window bounds (layer 0, largest area) for a given PID.
+    static func mainWindowInfo(pid: Int32, minWidth: Double = 600.0, minHeight: Double = 400.0) -> (wid: Int, bounds: CGRect)? {
+        guard let winList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let candidates = winList.filter { info in
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? Int32, ownerPID == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let b = info[kCGWindowBounds as String] as? [String: Double],
+                  let w = b["Width"], let h = b["Height"] else {
+                return false
+            }
+            return w >= minWidth && h >= minHeight
+        }
+        guard let best = candidates.max(by: { a, b in
+            let ba = a[kCGWindowBounds as String] as? [String: Double] ?? [:]
+            let bb = b[kCGWindowBounds as String] as? [String: Double] ?? [:]
+            return (ba["Width"] ?? 0) * (ba["Height"] ?? 0) < (bb["Width"] ?? 0) * (bb["Height"] ?? 0)
+        }),
+        let wid = best[kCGWindowNumber as String] as? Int,
+        let b = best[kCGWindowBounds as String] as? [String: Double] else {
+            return nil
+        }
+        let rect = CGRect(
+            x: b["X"] ?? 0,
+            y: b["Y"] ?? 0,
+            width: b["Width"] ?? 0,
+            height: b["Height"] ?? 0
+        )
+        return (wid, rect)
+    }
+
+    /// Searches the Electron launcher's Accessibility tree for a "连接" / "开机" button center point.
+    static func findLauncherConnectButtonCenterAX(pid: Int32, windowBounds: CGRect) -> (element: AXUIElement, center: CGPoint)? {
+        let axApp = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+
+        func axAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+            var val: AnyObject?
+            return AXUIElementCopyAttributeValue(el, name as CFString, &val) == .success ? val : nil
+        }
+
+        func frameOf(_ el: AXUIElement) -> CGRect? {
+            var pos = CGPoint.zero
+            var size = CGSize.zero
+            guard let pv = axAttr(el, kAXPositionAttribute),
+                  let sv = axAttr(el, kAXSizeAttribute),
+                  AXValueGetValue(pv as! AXValue, .cgPoint, &pos),
+                  AXValueGetValue(sv as! AXValue, .cgSize, &size),
+                  size.width > 10, size.height > 10 else {
+                return nil
+            }
+            return CGRect(origin: pos, size: size)
+        }
+
+        var found: (AXUIElement, CGPoint)?
+        var visited = 0
+
+        func walk(_ el: AXUIElement, depth: Int) {
+            if found != nil || depth > 22 || visited > 400 { return }
+            visited += 1
+
+            let title = (axAttr(el, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let desc = (axAttr(el, kAXDescriptionAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = (axAttr(el, kAXValueAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let texts = [title, desc, val].filter { !$0.isEmpty }
+
+            let isConnect = texts.contains { t in
+                t == "连接" || t == "→ 连接" || t == "立即连接" || t == "开机" || t == "唤醒"
+            }
+
+            if isConnect, let rect = frameOf(el) {
+                let center = CGPoint(x: rect.midX, y: rect.midY)
+                if windowBounds.contains(center) {
+                    found = (el, center)
+                    return
+                }
+            }
+
+            if let children = axAttr(el, kAXChildrenAttribute) as? [AXUIElement] {
+                for child in children {
+                    walk(child, depth: depth + 1)
+                    if found != nil { return }
+                }
+            }
+        }
+
+        if let wins = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] {
+            for w in wins {
+                walk(w, depth: 0)
+                if found != nil { break }
+            }
+        }
+        return found
+    }
+
+    /// Sends a real foreground left-click at screen coordinates (used when clicking the launcher's "连接" button).
+    static func performForegroundClick(at point: CGPoint) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        usleep(60_000)
+        if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) {
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
+            down.post(tap: .cghidEventTap)
+        }
+        usleep(70_000)
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) {
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    /// Clicks the "连接" button inside the 移动云电脑 launcher window.
+    /// Prefers AX tree lookup; falls back to the measured button center (16.6%, 38.1%) in the fixed 1122x653 launcher.
+    static func clickLauncherConnectButton(launcher: NSRunningApplication) -> Bool {
+        let pid = launcher.processIdentifier
+        guard let win = mainWindowInfo(pid: pid, minWidth: 800, minHeight: 450) else {
+            return false
+        }
+
+        DispatchQueue.main.sync {
+            if #available(macOS 14.0, *) {
+                launcher.activate()
+            } else {
+                launcher.activate(options: [.activateIgnoringOtherApps])
+            }
+        }
+        usleep(350_000)
+
+        // Re-read bounds in case activating moved/restored the window
+        let rect = mainWindowInfo(pid: pid, minWidth: 800, minHeight: 450)?.bounds ?? win.bounds
+
+        // Stage 1: Try Accessibility tree first
+        if let axHit = findLauncherConnectButtonCenterAX(pid: pid, windowBounds: rect) {
+            let pressErr = AXUIElementPerformAction(axHit.element, kAXPressAction as CFString)
+            if pressErr != .success {
+                performForegroundClick(at: axHit.center)
+            }
+            appendLog("auto-connect clicked via AX at (\(Int(axHit.center.x)), \(Int(axHit.center.y)))")
+            return true
+        }
+
+        // Stage 2: Exact relative fallback for the fixed 1122x653 launcher's first card "连接" pill button
+        let fallbackPt = CGPoint(
+            x: rect.origin.x + rect.size.width * 0.166,
+            y: rect.origin.y + rect.size.height * 0.381
+        )
+        performForegroundClick(at: fallbackPt)
+        appendLog("auto-connect clicked via window coords at (\(Int(fallbackPt.x)), \(Int(fallbackPt.y))) in bounds \(rect)")
+        return true
     }
 
     /// Dispatches zero-side-effect background SPICE keep-alive events to the cloud desktop window.
@@ -241,11 +396,23 @@ final class KeepAliveStore: ObservableObject {
         }
     }
 
+    @Published var autoConnectOnOpen: Bool = {
+        if UserDefaults.standard.object(forKey: "autoConnectOnOpen") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "autoConnectOnOpen")
+    }() {
+        didSet {
+            UserDefaults.standard.set(autoConnectOnOpen, forKey: "autoConnectOnOpen")
+        }
+    }
+
     @Published var viewerRunning: Bool = false
     @Published var launcherRunning: Bool = false
     @Published var viewerPID: Int32? = nil
     @Published var hasPermission: Bool = false
     @Published var isBusy: Bool = false
+    @Published var isConnectingCloudApp: Bool = false
     @Published var isClosingCloudApp: Bool = false
     @Published var lastStatusText: String = "尚未触发"
     @Published var lastSuccess: Bool? = nil
@@ -258,9 +425,12 @@ final class KeepAliveStore: ObservableObject {
 
     private var nextTriggerDate: Date?
     private var heartbeatTimer: Timer?
+    private var autoConnectedLauncherPID: Int32?
     private let workQueue = DispatchQueue(label: "com.yidongkeepalive.app.worker", qos: .userInitiated)
 
     init() {
+        // Don't hijack an already-open launcher on app startup; trigger when user clicks "打开并连接" or newly launches 移动云电脑
+        autoConnectedLauncherPID = KeepAliveEngine.runningLaunchers().first?.processIdentifier
         refreshSystemState()
         scheduleNext(fromNow: Double(intervalMinutes * 60))
 
@@ -293,8 +463,25 @@ final class KeepAliveStore: ObservableObject {
             viewerRunning = false
             viewerPID = nil
         }
-        launcherRunning = !KeepAliveEngine.runningLaunchers().isEmpty
+        let launchers = KeepAliveEngine.runningLaunchers()
+        let wasLauncherRunning = launcherRunning
+        launcherRunning = !launchers.isEmpty
+        if !launcherRunning {
+            autoConnectedLauncherPID = nil
+        }
         hasPermission = KeepAliveEngine.hasAccessibilityPermission()
+
+        // If the user opened 移动云电脑.app externally while auto-connect is ON, auto-click "连接" once per launcher PID
+        if autoConnectOnOpen,
+           !wasLauncherRunning,
+           let launcher = launchers.first,
+           !viewerRunning,
+           !isConnectingCloudApp,
+           !isClosingCloudApp,
+           autoConnectedLauncherPID != launcher.processIdentifier {
+            autoConnectedLauncherPID = launcher.processIdentifier
+            autoConnectExistingOrLaunching(waitInitialSeconds: 3.0)
+        }
     }
 
     private func updateCountdown() {
@@ -381,32 +568,147 @@ final class KeepAliveStore: ObservableObject {
             }
             return
         }
+
+        let launcherAlreadyRunning = !KeepAliveEngine.runningLaunchers().isEmpty
         if let launcher = KeepAliveEngine.runningLaunchers().first {
             if #available(macOS 14.0, *) {
                 launcher.activate()
             } else {
                 launcher.activate(options: [.activateIgnoringOtherApps])
             }
+            if autoConnectOnOpen {
+                autoConnectedLauncherPID = launcher.processIdentifier
+                autoConnectExistingOrLaunching(waitInitialSeconds: 0.6)
+            }
             return
         }
+
         let candidates = [
             (NSHomeDirectory() as NSString).appendingPathComponent("Applications/移动云电脑.app"),
             "/Applications/移动云电脑.app"
         ]
+        var launched = false
         for path in candidates where FileManager.default.fileExists(atPath: path) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: config, completionHandler: nil)
-            lastStatusText = "\(KeepAliveEngine.shortTime()) 正在打开移动云电脑…"
-            lastSuccess = nil
-            return
+            launched = true
+            break
         }
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: launcherBundleID) {
+        if !launched, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: launcherBundleID) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
+            launched = true
+        }
+
+        guard launched else {
+            lastStatusText = "\(KeepAliveEngine.shortTime()) 未找到移动云电脑.app"
+            lastSuccess = false
+            return
+        }
+
+        if autoConnectOnOpen {
+            autoConnectExistingOrLaunching(waitInitialSeconds: launcherAlreadyRunning ? 0.6 : 2.8)
+        } else {
             lastStatusText = "\(KeepAliveEngine.shortTime()) 正在打开移动云电脑…"
             lastSuccess = nil
+        }
+    }
+
+    private func autoConnectExistingOrLaunching(waitInitialSeconds: Double) {
+        guard !isConnectingCloudApp else { return }
+        if !KeepAliveEngine.hasAccessibilityPermission() {
+            lastStatusText = "\(KeepAliveEngine.shortTime()) 已打开客户端（自动连接需先授权）"
+            lastSuccess = false
+            return
+        }
+
+        isConnectingCloudApp = true
+        lastStatusText = "\(KeepAliveEngine.shortTime()) 正在自动连接云电脑…"
+        lastSuccess = nil
+
+        workQueue.async { [weak self] in
+            // 1. Wait up to 15s for launcher process & main 1122x653 window to appear
+            var launcherApp: NSRunningApplication?
+            for _ in 0..<30 {
+                if KeepAliveEngine.runningViewer() != nil {
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.isConnectingCloudApp = false
+                        self.refreshSystemState()
+                        self.lastStatusText = "\(KeepAliveEngine.shortTime()) 云电脑已连接"
+                        self.lastSuccess = true
+                    }
+                    return
+                }
+                if let app = KeepAliveEngine.runningLaunchers().first,
+                   KeepAliveEngine.mainWindowInfo(pid: app.processIdentifier, minWidth: 800, minHeight: 450) != nil {
+                    launcherApp = app
+                    break
+                }
+                usleep(500_000)
+            }
+
+            guard let launcher = launcherApp else {
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.isConnectingCloudApp = false
+                    self.refreshSystemState()
+                    self.lastStatusText = "\(KeepAliveEngine.shortTime()) 等待启动器窗口超时"
+                    self.lastSuccess = false
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                self?.autoConnectedLauncherPID = launcher.processIdentifier
+            }
+
+            // 2. Wait briefly for Electron cloud PC list to finish rendering
+            if waitInitialSeconds > 0 {
+                usleep(useconds_t(waitInitialSeconds * 1_000_000))
+            }
+
+            // 3. Try clicking "连接" (up to 2 attempts in case cold start loaded the card list slowly)
+            var connected = false
+            for attempt in 1...2 {
+                if KeepAliveEngine.runningViewer() != nil {
+                    connected = true
+                    break
+                }
+                if launcher.isTerminated { break }
+
+                _ = KeepAliveEngine.clickLauncherConnectButton(launcher: launcher)
+
+                // Wait up to 6s per attempt for the SPICE desktop viewer process to spawn
+                let waitTicks = attempt == 1 ? 12 : 16
+                for _ in 0..<waitTicks {
+                    usleep(500_000)
+                    if KeepAliveEngine.runningViewer() != nil {
+                        connected = true
+                        break
+                    }
+                }
+                if connected { break }
+            }
+
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isConnectingCloudApp = false
+                self.refreshSystemState()
+                let t = KeepAliveEngine.shortTime()
+                if connected {
+                    self.lastStatusText = "\(t) 已自动连接云电脑"
+                    self.lastSuccess = true
+                    if self.isEnabled {
+                        self.scheduleNext(fromNow: Double(self.intervalMinutes * 60))
+                    }
+                } else {
+                    self.lastStatusText = "\(t) 已点连接，请确认登录或云电脑状态"
+                    self.lastSuccess = nil
+                }
+            }
         }
     }
 
@@ -419,6 +721,7 @@ final class KeepAliveStore: ObservableObject {
         }
 
         isClosingCloudApp = true
+        autoConnectedLauncherPID = nil
         KeepAliveEngine.appendLog("closing 移动云电脑 (\(targets.count) process(es))")
 
         // First request graceful termination (viewer first, then launcher)
@@ -600,6 +903,19 @@ struct ContentView: View {
                 Divider()
 
                 HStack {
+                    Text("打开后自动连接")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Toggle("", isOn: $store.autoConnectOnOpen)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .labelsHidden()
+                }
+
+                Divider()
+
+                HStack {
                     Text("最近状态")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
@@ -640,10 +956,22 @@ struct ContentView: View {
             // Bottom Cloud PC Open / Close buttons
             HStack(spacing: 10) {
                 Button(action: { store.openCloudComputerApp() }) {
-                    Label(store.anyCloudAppRunning ? "打开 / 切到云电脑" : "打开移动云电脑", systemImage: "play.circle")
+                    if store.isConnectingCloudApp {
+                        HStack(spacing: 6) {
+                            ProgressView().scaleEffect(0.55)
+                            Text("正在连接…")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 16)
+                    } else {
+                        Label(
+                            store.viewerRunning ? "切到移动云电脑" : (store.autoConnectOnOpen ? "打开并连接云电脑" : "打开移动云电脑"),
+                            systemImage: "play.circle"
+                        )
                         .frame(maxWidth: .infinity)
+                    }
                 }
                 .controlSize(.regular)
+                .disabled(store.isConnectingCloudApp || store.isClosingCloudApp)
 
                 Button(role: .destructive, action: { store.closeCloudComputerApp() }) {
                     if store.isClosingCloudApp {
