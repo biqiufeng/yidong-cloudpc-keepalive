@@ -1,0 +1,11 @@
+# Build outputs
+dist/
+build/
+*.iconset/
+
+# macOS clutter
+.DS_Store
+._*
+*.swp
+*.swo
+*~
