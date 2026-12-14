@@ -81,7 +81,9 @@ echo "==> Built successfully: $APP_BUNDLE"
 if [ "$INSTALL" = true ]; then
   TARGET="$HOME/Applications/$APP_NAME"
   echo "==> Installing to $TARGET"
-  pkill -x "$BIN_NAME" 2>/dev/null || true
+  if pkill -x "$BIN_NAME" 2>/dev/null; then
+    sleep 0.6
+  fi
   mkdir -p "$HOME/Applications"
   rm -rf "$TARGET"
   cp -R "$APP_BUNDLE" "$TARGET"

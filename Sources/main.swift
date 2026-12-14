@@ -74,7 +74,9 @@ final class KeepAliveEngine {
     }
 
     static func hasAccessibilityPermission() -> Bool {
-        CGPreflightPostEventAccess() && AXIsProcessTrusted()
+        // AXIsProcessTrusted updates immediately after granting permission;
+        // CGPreflightPostEventAccess is cached per-process until restart.
+        AXIsProcessTrusted() || CGPreflightPostEventAccess()
     }
 
     static func latestViewerLogFile() -> String? {
@@ -577,7 +579,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     let store = KeepAliveStore()
 
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu (enables ⌘H and ⌘Q)
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        let appName = "移动云电脑保活"
+        appMenu.addItem(withTitle: "隐藏 \(appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "退出 \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        // Window menu (enables ⌘W and ⌘M)
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
         let contentView = ContentView(store: store)
         let hosting = NSHostingView(rootView: contentView)
         hosting.translatesAutoresizingMaskIntoConstraints = false
